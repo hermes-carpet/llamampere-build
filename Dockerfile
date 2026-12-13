@@ -55,9 +55,11 @@ FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
-# Runtime deps the server/bench may link (curl for URL model fetch, zlib, CA certs).
+# Runtime deps the server/bench may link (curl for URL model fetch, zlib, CA
+# certs, and libgomp1 -- the OpenMP runtime the CPU path links; the CUDA runtime
+# base doesn't ship it, only the devel base does).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libcurl4 zlib1g ca-certificates \
+        libcurl4 zlib1g ca-certificates libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Built binaries + shared libs. The runtime base provides libcudart / libcublas /
@@ -68,11 +70,13 @@ COPY --from=build /src/build/bin/llama-bench  /usr/local/bin/llama-bench
 COPY --from=build /src/build/bin/lib*.so*     /usr/local/lib/
 RUN echo "/usr/local/cuda/lib64" > /etc/ld.so.conf.d/00-cuda.conf && ldconfig
 
-# Sanity: fail if any NEEDED lib is unresolvable. libcuda.so.1 is the host GPU
-# driver, injected by nvidia-container-toolkit at runtime — expected absent here.
-RUN missing=$(ldd /usr/local/bin/llama-server 2>&1 | grep "not found" | grep -v "libcuda.so.1" || true); \
-    if [ -n "$missing" ]; then echo "ERROR: unresolved libs:"; echo "$missing"; exit 1; \
-    else echo "OK: all llama-server NEEDED libs resolved (driver injected at runtime)"; fi
+# Sanity: fail if any NEEDED lib is unresolvable, for BOTH tools. libcuda.so.1 is
+# the host GPU driver, injected by nvidia-container-toolkit at runtime — expected
+# absent here and explicitly allowed.
+RUN for bin in /usr/local/bin/llama-server /usr/local/bin/llama-bench; do \
+      missing=$(ldd "$bin" 2>&1 | grep "not found" | grep -v "libcuda.so.1" || true); \
+      if [ -n "$missing" ]; then echo "ERROR: unresolved libs in $bin:"; echo "$missing"; exit 1; fi; \
+    done; echo "OK: all NEEDED libs resolved for server+bench (driver injected at runtime)"
 
 # Both tools are in PATH. Default shows server usage; override e.g.:
 #   docker run --gpus all -v "$PWD/models:/models" <image> llama-server -m /models/m.gguf
