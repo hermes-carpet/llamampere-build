@@ -52,13 +52,15 @@ RUN cmake -B build -G Ninja \
 # Strip debug symbols (libggml-cuda.so is ~224 MB unstripped).
 RUN find build/bin -name 'lib*.so*' -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
 
-# Stage the 3 CUDA runtime libs the binary actually links (found wherever the
-# toolkit laid them out; -L dereferences the SONAME symlink). Fails fast if a
-# lib is missing.
+# Stage the 3 CUDA runtime libs the binary actually links. /usr/local/cuda is a
+# symlink (-> /etc/alternatives/cuda -> /usr/local/cuda-13.5) and find(1) does
+# not descend a symlink start point without -L -- hence -L. cp -L derefs the
+# SONAME symlink. Fails fast if a lib is missing.
 RUN mkdir -p /cuda-libs && \
     for n in libcudart.so.13 libcublas.so.13 libcublasLt.so.13; do \
-      f=$(find /usr/local/cuda -name "$n" -print -quit); \
+      f=$(find -L /usr/local/cuda -name "$n" -print -quit); \
       [ -n "$f" ] || { echo "missing CUDA lib: $n"; exit 1; }; \
+      echo "staging $f"; \
       cp -L "$f" /cuda-libs/; \
     done && ls -la /cuda-libs
 
