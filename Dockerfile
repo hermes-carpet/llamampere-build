@@ -5,8 +5,11 @@
 # Multi-stage:
 #   build   -> nvidia/cuda devel (nvcc + headers) compiles llama-server /
 #              llama-bench with sm_86 SASS only, then strips debug symbols.
-#   runtime -> nvidia/cuda runtime base (libcudart / libcublas / libcublasLt)
-#              + the built binaries and libs. Far smaller than the devel base.
+#   runtime -> minimal ubuntu:24.04 carrying ONLY what the binaries link:
+#              libcudart / libcublas / libcublasLt + the built libs. Replaces
+#              the nvidia/cuda "runtime" base, which also ships cuFFT / cuRAND /
+#              cuSPARSE / cuSOLVER / NPP / NCCL / cuda-compat (~1.8 GB) that
+#              llama.cpp never loads.
 #
 # The GPU driver (libcuda.so.1) is NOT bundled — nvidia-container-toolkit
 # injects the host driver at runtime. Run with:  docker run --gpus all <image>
@@ -49,26 +52,45 @@ RUN cmake -B build -G Ninja \
 # Strip debug symbols (libggml-cuda.so is ~224 MB unstripped).
 RUN find build/bin -name 'lib*.so*' -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
 
-# ===== Stage 2: slim runtime =====
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
+# Stage the 3 CUDA runtime libs the binary actually links (found wherever the
+# toolkit laid them out; -L dereferences the SONAME symlink). Fails fast if a
+# lib is missing.
+RUN mkdir -p /cuda-libs && \
+    for n in libcudart.so.13 libcublas.so.13 libcublasLt.so.13; do \
+      f=$(find /usr/local/cuda -name "$n" -print -quit); \
+      [ -n "$f" ] || { echo "missing CUDA lib: $n"; exit 1; }; \
+      cp -L "$f" /cuda-libs/; \
+    done && ls -la /cuda-libs
+
+# ===== Stage 2: minimal runtime =====
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 
-# Runtime deps the server/bench may link (curl for URL model fetch, zlib, CA
-# certs, and libgomp1 -- the OpenMP runtime the CPU path links; the CUDA runtime
-# base doesn't ship it, only the devel base does).
+# Runtime deps the server/bench link (curl for URL model fetch, zlib, CA certs,
+# and libgomp1 -- the OpenMP runtime the CPU path links).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libcurl4 zlib1g ca-certificates libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Built binaries + shared libs. The runtime base provides libcudart / libcublas /
-# libcublasLt; /usr/local/lib is in the default ld.so.conf, so ldconfig makes the
-# copied libs resolvable.
+# CUDA runtime libs ONLY -- the 3 files the binaries link. Real files; ldconfig
+# mints the SONAME symlinks (libcudart.so.13 -> libcudart.so.13.5.76, etc.).
+COPY --from=build /cuda-libs/ /usr/local/lib/
+
+# Built binaries + shared libs. Docker COPY dereferences symlinks, so a
+# `lib*.so*` glob would copy each lib 3x (.so / .so.1 / .so.1.0.0 names).
+# Copy the real .so.1.0.0 files + the two unversioned impl libs only, then let
+# ldconfig mint the versioned SONAME symlinks (lib*.so.1 -> lib*.so.1.0.0).
+COPY --from=build /src/build/bin/lib*.so.1.0.0            /usr/local/lib/
+COPY --from=build /src/build/bin/libllama-server-impl.so  /usr/local/lib/
+COPY --from=build /src/build/bin/libllama-bench-impl.so   /usr/local/lib/
 COPY --from=build /src/build/bin/llama-server /usr/local/bin/llama-server
 COPY --from=build /src/build/bin/llama-bench  /usr/local/bin/llama-bench
-COPY --from=build /src/build/bin/lib*.so*     /usr/local/lib/
-RUN echo "/usr/local/cuda/lib64" > /etc/ld.so.conf.d/00-cuda.conf && ldconfig
+
+RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/zz-local.conf && ldconfig
 
 # Sanity: fail if any NEEDED lib is unresolvable, for BOTH tools. libcuda.so.1 is
 # the host GPU driver, injected by nvidia-container-toolkit at runtime — expected
